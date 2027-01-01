@@ -14,14 +14,22 @@ from tokenizer import FastBPE
 
 def generate_text(model: DyadicConceptLM, bpe: FastBPE, prompt: str,
                   max_tokens: int = 320, temperature: float = 0.65,
-                  top_k: int = 40, repetition_penalty: float = 1.08, device: str = "cuda") -> str:
+                  top_k: int = 40, repetition_penalty: float = 1.08,
+                  use_immune_refractory: bool = False, stride_ratio: float = 0.5,
+                  min_p: float = 0.0, contrastive_alpha: float = 0.0,
+                  contrastive_short_window: int = 32, best_of_n: int = 1,
+                  lookahead_chunk: int = 32, device: str = "cuda") -> str:
     ids = bpe.encode(prompt)
     if len(ids) == 0:
         ids = [0]
     p_tensor = torch.tensor(ids, dtype=torch.int64, device=device).unsqueeze(0)
     out = model.generate(
         p_tensor, max_new_tokens=max_tokens, temperature=temperature,
-        top_k=top_k, repetition_penalty=repetition_penalty
+        top_k=top_k, repetition_penalty=repetition_penalty,
+        use_immune_refractory=use_immune_refractory, stride_ratio=stride_ratio,
+        min_p=min_p, contrastive_alpha=contrastive_alpha,
+        contrastive_short_window=contrastive_short_window,
+        best_of_n=best_of_n, lookahead_chunk=lookahead_chunk,
     )
     return bpe.decode(out[0, len(ids):].tolist())
 
@@ -35,6 +43,13 @@ def main():
     p.add_argument("--temperature", type=float, default=0.65)
     p.add_argument("--top_k", type=int, default=40)
     p.add_argument("--repetition_penalty", type=float, default=1.08)
+    p.add_argument("--use_immune_refractory", action="store_true")
+    p.add_argument("--stride_ratio", type=float, default=0.5)
+    p.add_argument("--min_p", type=float, default=0.0)
+    p.add_argument("--contrastive_alpha", type=float, default=0.0)
+    p.add_argument("--contrastive_short_window", type=int, default=32)
+    p.add_argument("--best_of_n", type=int, default=1)
+    p.add_argument("--lookahead_chunk", type=int, default=32)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--interactive", action="store_true")
     args = p.parse_args()
@@ -60,12 +75,18 @@ def main():
                 break
             print(prompt + generate_text(
                 model, bpe, prompt, args.max_tokens, args.temperature,
-                args.top_k, args.repetition_penalty, device
+                args.top_k, args.repetition_penalty,
+                args.use_immune_refractory, args.stride_ratio,
+                args.min_p, args.contrastive_alpha, args.contrastive_short_window,
+                args.best_of_n, args.lookahead_chunk, device
             ), flush=True)
     else:
         cont = generate_text(
             model, bpe, args.prompt, args.max_tokens, args.temperature,
-            args.top_k, args.repetition_penalty, device
+            args.top_k, args.repetition_penalty,
+            args.use_immune_refractory, args.stride_ratio,
+            args.min_p, args.contrastive_alpha, args.contrastive_short_window,
+            args.best_of_n, args.lookahead_chunk, device
         )
         print(f"\n=== PROMPT ===\n{args.prompt}\n\n=== GENERATED ===\n{cont}", flush=True)
 

@@ -5,6 +5,7 @@ Supports fixed-step cosine schedule (--steps > 0) or indefinite training with
 EMA-smoothed validation patience (--steps 0 --patience 6).
 """
 import argparse
+import copy
 import json
 import math
 import os
@@ -21,11 +22,11 @@ from tokenizer import load_or_build_dataset
 def get_contiguous_chain_batch(data_t: torch.Tensor, block: int, bsz: int, chain: int,
                                device: str, rng: torch.Generator):
     span = block * chain + 1
-    starts = torch.randint(0, len(data_t) - span, (bsz,), generator=rng)
-    offsets = torch.arange(span)
+    starts = torch.randint(0, len(data_t) - span, (bsz,), generator=rng).to(data_t.device)
+    offsets = torch.arange(span, device=data_t.device)
     seqs = data_t[starts.unsqueeze(1) + offsets.unsqueeze(0)]
-    xb = seqs[:, :-1].view(bsz, chain, block).transpose(0, 1).contiguous().to(device)
-    yb = seqs[:, 1:].view(bsz, chain, block).transpose(0, 1).contiguous().to(device)
+    xb = seqs[:, :-1].view(bsz, chain, block).transpose(0, 1).contiguous().to(device=device, dtype=torch.int64)
+    yb = seqs[:, 1:].view(bsz, chain, block).transpose(0, 1).contiguous().to(device=device, dtype=torch.int64)
     return xb, yb
 
 
@@ -110,12 +111,26 @@ def main():
     p.add_argument("--min_lr", type=float, default=2e-5)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume", type=str, default="")
+    p.add_argument("--allow_partial_load", action="store_true")
+    p.add_argument("--use_noether_gauge", action="store_true")
+    p.add_argument("--noether_weight", type=float, default=0.05)
+    p.add_argument("--save_final", action="store_true", help="Save final step checkpoint instead of min(val_chain_ce)")
+    p.add_argument("--use_contrastive_critic", action="store_true")
+    p.add_argument("--critic_weight", type=float, default=0.05)
+    p.add_argument("--use_immune_refractory", action="store_true")
+    p.add_argument("--mask_prob", type=float, default=0.075)
+    p.add_argument("--use_kl_rollout", action="store_true")
+    p.add_argument("--kl_weight", type=float, default=0.15)
+    p.add_argument("--ul_weight", type=float, default=0.25)
     p.add_argument("--save_ckpt", type=str, default="ckpt_dyadic_concept.pt")
     p.add_argument("--out", type=str, default="train_results.json")
     args = p.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = (device == "cuda") and torch.cuda.is_bf16_supported()
+    if device == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     if device == "cuda":
@@ -125,6 +140,8 @@ def main():
     data = torch.tensor(tokens, dtype=torch.int64)
     split = int(len(data) * 0.90)
     train_t, val_t = data[:split], data[split:]
+    if device == "cuda":
+        train_t = train_t.to(device=device, dtype=torch.int32)
 
     cfg = DyadicConceptConfig(
         vocab_size=bpe.vocab_size,
@@ -144,6 +161,9 @@ def main():
         pre_final_concept=args.pre_final_concept,
         use_mtp=args.use_mtp,
         use_ckpt=args.use_ckpt,
+        use_immune_refractory=args.use_immune_refractory,
+        use_noether_gauge=args.use_noether_gauge,
+        use_contrastive_critic=args.use_contrastive_critic,
     )
     model = DyadicConceptLM(cfg).to(device)
 
@@ -152,7 +172,18 @@ def main():
     ck = None
     if args.resume and os.path.exists(args.resume):
         ck = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ck["model_state"])
+        if "config" in ck:
+            cfg = DyadicConceptConfig.from_dict(ck["config"])
+            cfg.use_immune_refractory = args.use_immune_refractory
+            cfg.use_noether_gauge = args.use_noether_gauge
+            cfg.use_contrastive_critic = args.use_contrastive_critic
+            cfg.use_ckpt = args.use_ckpt
+            model = DyadicConceptLM(cfg).to(device)
+        if args.allow_partial_load:
+            missing, unexpected = model.load_state_dict(ck["model_state"], strict=False)
+            print(f"Partial-loaded weights from {args.resume} (missing={len(missing)}, unexpected={len(unexpected)})", flush=True)
+        else:
+            model.load_state_dict(ck["model_state"])
         resumed = True
         if ck.get("val_chain_ce") is not None:
             best_val = float(ck["val_chain_ce"])
@@ -160,12 +191,31 @@ def main():
 
     opt = model.configure_optimizers(learning_rate=args.lr, router_lr=args.lr * 2.0)
     if ck is not None and "optimizer_state" in ck:
-        opt.load_state_dict(ck["optimizer_state"])
-        print("Restored AdamW optimizer_state", flush=True)
+        ck_opt = ck["optimizer_state"]
+        groups_match = (
+            len(ck_opt.get("param_groups", [])) == len(opt.param_groups)
+            and all(len(g1["params"]) == len(g2["params"]) for g1, g2 in zip(ck_opt["param_groups"], opt.param_groups))
+        )
+        if groups_match:
+            opt.load_state_dict(ck_opt)
+            print("Restored AdamW optimizer_state", flush=True)
+        elif args.allow_partial_load:
+            print("Skipped optimizer_state (param groups changed under --allow_partial_load)", flush=True)
+        else:
+            opt.load_state_dict(ck_opt)
 
     toks_per_step = args.bsz * args.chain * args.block
     n_params = sum(p.numel() for p in model.parameters())
     print(f"DyadicConceptLM params={n_params:,} | toks/step={toks_per_step:,} | steps={args.steps} | lr={args.lr}->{args.min_lr}", flush=True)
+
+    ref_model = None
+    if args.use_kl_rollout:
+        ref_model = copy.deepcopy(model).eval()
+        for rp in ref_model.parameters():
+            rp.requires_grad_(False)
+        if use_amp:
+            ref_model = ref_model.to(dtype=torch.bfloat16)
+        print("Initialized frozen bf16 reference model for KL-anchored rollout", flush=True)
 
     rng = torch.Generator(device="cpu").manual_seed(args.seed + (10000 if resumed else 0))
     mask_rng = torch.Generator(device="cpu").manual_seed(args.seed + 999 + (10000 if resumed else 0))
@@ -215,7 +265,7 @@ def main():
         ntp_sum = 0.0
 
         for wi in range(args.chain):
-            mflags = (torch.rand(xb[wi].shape, generator=mask_rng) < 0.075).to(device)
+            mflags = (torch.rand(xb[wi].shape, generator=mask_rng) < args.mask_prob).to(device) if args.mask_prob > 0.0 else None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 ce, reg, st = model.window(
                     xb[wi], 0.001, causal=True, mask_emb_flags=mflags, prev_l2=prev_l2, targets=yb[wi]
@@ -255,6 +305,84 @@ def main():
                     ) / n_bw
                 b_loss.backward()
 
+        if args.use_noether_gauge and args.noether_weight > 0.0:
+            x_n = xb[-1, :, :128]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                model.eval()
+                with torch.no_grad():
+                    _, _, st_t = model.window(x_n, 0.0, causal=True)
+                model.train()
+                logits_n, _, _ = model.window(x_n, 0.0, causal=True)
+                g_probs = F.gumbel_softmax(logits_n, tau=1.0, hard=True, dim=-1)
+                x_roll_emb = torch.cat([model.tok_emb(x_n[:, :1]), g_probs[:, :-1] @ model.tok_emb.weight], dim=1)
+                _, _, st_r = model.window_from_embeds(x_roll_emb, 0.0, causal=True)
+                g_r = st_r["gauge"]
+                g_t = st_t["gauge"].detach()
+                pos_sim = (g_r * g_t).sum(dim=-1)
+                if g_r.size(0) > 1:
+                    neg_sim = (g_r * g_t.roll(1, dims=0)).sum(dim=-1)
+                    gauge_loss = (1.0 - pos_sim).mean() + F.relu(neg_sim - 0.2).mean()
+                else:
+                    gauge_loss = (1.0 - pos_sim).mean()
+                noether_loss = args.noether_weight * gauge_loss
+            noether_loss.backward()
+
+        if args.use_contrastive_critic and args.critic_weight > 0.0 and args.bsz >= 2:
+            x_c = xb[-1, :, -256:]
+            x_d = torch.cat([x_c[:, :128], x_c.roll(1, dims=0)[:, 128:]], dim=1)
+            K_c = 256 // args.fixed_chunk_len if args.fixed_chunk_len > 0 else args.n_chunks
+            half_k = max(1, K_c // 2)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                _, _, st_c = model.window(x_c, 0.0, causal=True)
+                h_c = st_c["h_out"]
+                _, _, st_d = model.window(x_d, 0.0, causal=True)
+                h_d = st_d["h_out"]
+                s_c = model.score_chunk_coherence(h_c, K_c)[:, half_k:]
+                s_d = model.score_chunk_coherence(h_d, K_c)[:, half_k:]
+                critic_loss = args.critic_weight * F.relu(1.0 - (s_c - s_d)).mean()
+            critic_loss.backward()
+
+        if args.use_kl_rollout and ref_model is not None:
+            x_r = xb[-1, :, -256:]
+            y_r = yb[-1, :, -256:]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                with torch.no_grad():
+                    logits_ref, _, _ = ref_model.window(x_r, 0.0, causal=True)
+                    logp_ref = F.log_softmax(logits_ref.float(), dim=-1)
+                    p_ref = logp_ref.exp()
+                logits_stu, _, _ = model.window(x_r, 0.0, causal=True)
+                logp_stu = F.log_softmax(logits_stu.float(), dim=-1)
+                kl_loss = (p_ref * (logp_ref - logp_stu)).sum(dim=-1).mean()
+
+                # Bigram-repeat unlikelihood loss over recent 32-token context
+                B_r, T_r = x_r.shape
+                u_mask = torch.zeros_like(logp_stu)
+                x_cpu = x_r.detach().cpu().tolist()
+                y_cpu = y_r.detach().cpu().tolist()
+                for b_i in range(B_r):
+                    for t_i in range(32, T_r):
+                        cur_tok = x_cpu[b_i][t_i]
+                        tgt_tok = y_cpu[b_i][t_i]
+                        for s_i in range(t_i - 32, t_i):
+                            if x_cpu[b_i][s_i] == cur_tok:
+                                nxt = x_cpu[b_i][s_i + 1]
+                                if nxt != tgt_tok:
+                                    u_mask[b_i, t_i, nxt] = 1.0
+                probs_stu = logp_stu.exp()
+                ul_loss = -(torch.log((1.0 - probs_stu).clamp(min=1e-5)) * u_mask).sum(dim=-1).mean()
+
+                # Scheduled self-prefix denoising rollout (15% top-5 sampled tokens)
+                with torch.no_grad():
+                    top5_v, top5_i = torch.topk(logits_stu.detach()[:, :-1], 5, dim=-1)
+                    samp_idx = torch.multinomial(F.softmax(top5_v.float(), dim=-1).view(-1, 5), 1).view(B_r, T_r - 1)
+                    tok_self = torch.gather(top5_i, -1, samp_idx.unsqueeze(-1)).squeeze(-1)
+                    rep_m = torch.rand((B_r, T_r - 1), device=device) < 0.15
+                    x_self = x_r.clone()
+                    x_self[:, 1:] = torch.where(rep_m, tok_self, x_r[:, 1:])
+                ce_roll, _, _ = model.window(x_self, 0.0, causal=True, targets=y_r)
+                kl_roll_loss = args.kl_weight * kl_loss + args.ul_weight * ul_loss + 0.5 * ce_roll
+            kl_roll_loss.backward()
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
 
@@ -279,7 +407,7 @@ def main():
             history.append({"step": step, "val_chain_ce": round(val_ce, 4), "ema_val": round(ema_val, 4), "val_ppl": round(val_ppl, 2)})
             if val_ce < best_val:
                 best_val = val_ce
-                if args.save_ckpt and args.save_ckpt.lower() != "none":
+                if (not args.save_final) and args.save_ckpt and args.save_ckpt.lower() != "none":
                     torch.save({
                         "model_state": model.state_dict(),
                         "optimizer_state": opt.state_dict(),
@@ -302,6 +430,17 @@ def main():
             if args.patience > 0 and no_improve >= args.patience:
                 print(f"Early stopping at step {step} (best_val={best_val:.4f}, best_ema={best_ema_val:.4f})", flush=True)
                 break
+
+    if args.save_final and args.save_ckpt and args.save_ckpt.lower() != "none":
+        last_val = history[-1]["val_chain_ce"] if history else best_val
+        torch.save({
+            "model_state": model.state_dict(),
+            "optimizer_state": opt.state_dict(),
+            "config": cfg.__dict__,
+            "val_chain_ce": last_val,
+            "step": step,
+        }, args.save_ckpt)
+        print(f"  >> Saved final ckpt ({last_val:.4f}) -> {args.save_ckpt}", flush=True)
 
     dt = time.time() - t0
     tok_s = (step * toks_per_step) / max(1e-6, dt)

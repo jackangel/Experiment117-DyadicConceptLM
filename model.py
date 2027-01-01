@@ -64,6 +64,10 @@ class DyadicConceptConfig:
     # Multi-Token Prediction (training-only auxiliary heads)
     use_mtp: bool = False
     use_ckpt: bool = False
+    # Coherence & Gauge Mechanisms
+    use_immune_refractory: bool = False
+    use_noether_gauge: bool = False
+    use_contrastive_critic: bool = False
 
     @classmethod
     def from_dict(cls, d: dict) -> "DyadicConceptConfig":
@@ -455,6 +459,25 @@ def _compute_router_stats(p: torch.Tensor, z_use: torch.Tensor, n_concepts: int)
     return switch, z_loss
 
 
+def _mha_sdpa(mha: nn.MultiheadAttention, x: torch.Tensor, attn_mask: Optional[torch.Tensor]) -> torch.Tensor:
+    B, L, D = x.shape
+    H = mha.num_heads
+    hd = D // H
+    qkv = F.linear(x, mha.in_proj_weight, mha.in_proj_bias)
+    q, k, v = qkv.view(B, L, 3, H, hd).unbind(dim=2)
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    sdpa_mask = None
+    if attn_mask is not None:
+        if attn_mask.dim() == 2:
+            sdpa_mask = (attn_mask == 0).unsqueeze(0).unsqueeze(0)
+        elif attn_mask.dim() == 3:
+            sdpa_mask = attn_mask.view(B, H, L, L)
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=sdpa_mask, dropout_p=mha.dropout if mha.training else 0.0
+    )
+    return F.linear(out.transpose(1, 2).contiguous().view(B, L, D), mha.out_proj.weight, mha.out_proj.bias)
+
+
 class DyadicConceptBlock(nn.Module):
     """Master transformer block: RMSNorm + DyadicShelfAttention (or RoPE Attn) + RMSNorm + SwiGLU."""
     def __init__(self, config: DyadicConceptConfig):
@@ -478,10 +501,12 @@ class ConceptBranchL1(nn.Module):
     """Level-1 token->concept routing with recency/global carry and CoherenceWriteGate."""
     def __init__(self, d_model=512, n_head=8, n_concepts=128, rank=16, dropout=0.05,
                  n_chunks=16, vocab=4096, slot_drop=0.125, chunk_decay=0.80,
-                 state_conditioned=True, gate_bias=4.0, fixed_chunk_len=0):
+                 state_conditioned=True, gate_bias=4.0, fixed_chunk_len=0,
+                 use_noether_gauge: bool = False):
         super().__init__()
         self.n_concepts = n_concepts
         self.n_chunks = n_chunks
+        self.n_head = n_head
         self.fixed_chunk_len = fixed_chunk_len
         self.slot_drop = slot_drop
         self.router_norm = RMSNorm(d_model)
@@ -492,6 +517,7 @@ class ConceptBranchL1(nn.Module):
         self.write_gate = CoherenceWriteGate(d_model, rank=rank, init_bias=gate_bias, state_conditioned=state_conditioned)
         self.aux_head = nn.Linear(d_model, vocab, bias=True)
         self.recency_logit = nn.Parameter(torch.zeros(n_concepts))
+        self.chunk_recency_alpha = nn.Parameter(torch.zeros(n_head)) if use_noether_gauge else None
 
         nn.init.normal_(self.map.weight, std=0.10)
         nn.init.orthogonal_(self.codebook.weight)
@@ -546,6 +572,12 @@ class ConceptBranchL1(nn.Module):
             mix = torch.sigmoid(self.recency_logit).view(1, 1, C, 1).to(dtype=E.dtype)
             slots = mix * slots_d + (1.0 - mix) * slots_g + self.codebook.weight.view(1, 1, C, D)
             attn_mask = self.attn_mask[:K * C, :K * C].to(dtype=slots.dtype)
+            if self.chunk_recency_alpha is not None:
+                chunk_id = torch.arange(K * C, device=slots.device) // C
+                delta_k = (chunk_id.unsqueeze(1) - chunk_id.unsqueeze(0)).clamp(min=0).to(dtype=slots.dtype)
+                alpha = (0.05 * self.chunk_recency_alpha).to(dtype=slots.dtype).view(self.n_head, 1, 1)
+                bias = -alpha * torch.log1p(delta_k).unsqueeze(0)
+                attn_mask = (attn_mask.unsqueeze(0) + bias).unsqueeze(0).expand(B, self.n_head, K * C, K * C).reshape(B * self.n_head, K * C, K * C)
         else:
             slots = E / Mp.clamp(min=0.5) + self.codebook.weight.view(1, 1, C, D)
             attn_mask = None
@@ -574,7 +606,8 @@ class ConceptLevel2(nn.Module):
     """Level-2 abstract concept routing with cross-window carry, slot fatigue, and CoherenceWriteGate."""
     def __init__(self, d_model=512, n_head=8, n_concepts_l2=64, rank=16, dropout=0.05,
                  n_chunks=16, vocab=4096, slot_drop=0.125, chunk_decay=0.80, tau=0.5,
-                 state_conditioned=True, gate_bias=4.0, use_slot_fatigue=False):
+                 state_conditioned=True, gate_bias=4.0, use_slot_fatigue=False,
+                 use_noether_gauge: bool = False):
         super().__init__()
         self.n_concepts = n_concepts_l2
         self.n_chunks = n_chunks
@@ -583,6 +616,12 @@ class ConceptLevel2(nn.Module):
         self.slot_drop = slot_drop
         self.tau = tau
         self.fatigue_kappa = nn.Parameter(torch.tensor(0.5)) if use_slot_fatigue else None
+        self.chunk_recency_alpha = nn.Parameter(torch.zeros(n_head)) if use_noether_gauge else None
+        if use_noether_gauge:
+            self.gauge_proj = nn.Linear(d_model, 32, bias=False)
+            nn.init.normal_(self.gauge_proj.weight, std=0.02)
+        else:
+            self.gauge_proj = None
 
         self.router_norm = RMSNorm(d_model)
         self.codebook = nn.Embedding(n_concepts_l2, d_model)
@@ -647,6 +686,12 @@ class ConceptLevel2(nn.Module):
             mix = torch.sigmoid(self.recency_logit).view(1, 1, C2, 1).to(dtype=E2.dtype)
             slots2 = mix * slots2_d + (1.0 - mix) * slots2_g + self.codebook.weight.view(1, 1, C2, D)
             attn_mask = self.attn_mask[:K * C2, :K * C2].to(dtype=slots2.dtype)
+            if self.chunk_recency_alpha is not None:
+                chunk_id = torch.arange(K * C2, device=slots2.device) // C2
+                delta_k = (chunk_id.unsqueeze(1) - chunk_id.unsqueeze(0)).clamp(min=0).to(dtype=slots2.dtype)
+                alpha = (0.05 * self.chunk_recency_alpha).to(dtype=slots2.dtype).view(self.n_head, 1, 1)
+                bias = -alpha * torch.log1p(delta_k).unsqueeze(0)
+                attn_mask = (attn_mask.unsqueeze(0) + bias).unsqueeze(0).expand(B, self.n_head, K * C2, K * C2).reshape(B * self.n_head, K * C2, K * C2)
 
             next_Eg, next_Mg = (0.5 * Ep2_g[:, -1]).detach(), (0.5 * Mpp2_g[:, -1]).detach()
             next_Ed, next_Md = Ep2_d[:, -1].detach(), Mpp2_d[:, -1].detach()
@@ -699,7 +744,8 @@ class ConceptLevel2(nn.Module):
         switch2, z_loss2 = _compute_router_stats(
             p2.reshape(B, K * C1, C2), (z_use * self.tau).reshape(B, K * C1, C2), C2
         )
-        return cw2, p2, chunk_cw2, switch2, z_loss2, next_Eg, next_Mg, next_Ed, next_Md, attn_out2
+        gauge = F.normalize(self.gauge_proj(attn_out2.mean(dim=2)), dim=-1) if self.gauge_proj is not None else None
+        return cw2, p2, chunk_cw2, switch2, z_loss2, next_Eg, next_Mg, next_Ed, next_Md, attn_out2, gauge
 
 
 def chunked_cross_entropy(hidden_states: torch.Tensor, weight: torch.Tensor, targets: torch.Tensor, chunk_size: int = 2048):
@@ -758,6 +804,7 @@ class DyadicConceptLM(nn.Module):
                 config.n_chunks, config.vocab_size, slot_drop=config.slot_drop, chunk_decay=config.chunk_decay,
                 state_conditioned=config.coherence_state_conditioned, gate_bias=config.coherence_gate_bias,
                 fixed_chunk_len=config.fixed_concept_chunk_len,
+                use_noether_gauge=config.use_noether_gauge,
             )
             self.gamma_c1 = nn.Parameter(torch.ones(config.d_model))
             self.branch2 = ConceptLevel2(
@@ -765,6 +812,7 @@ class DyadicConceptLM(nn.Module):
                 config.n_chunks, config.vocab_size, slot_drop=config.slot_drop, chunk_decay=config.chunk_decay,
                 tau=config.l2_tau, state_conditioned=config.coherence_state_conditioned,
                 gate_bias=config.coherence_gate_bias, use_slot_fatigue=config.use_slot_fatigue,
+                use_noether_gauge=config.use_noether_gauge,
             )
             self.gamma_c2 = nn.Parameter(torch.ones(config.d_model))
         else:
@@ -792,6 +840,16 @@ class DyadicConceptLM(nn.Module):
             ])
         else:
             self.mtp_heads = None
+
+        if config.use_contrastive_critic:
+            self.coherence_critic = nn.Sequential(
+                RMSNorm(config.d_model),
+                nn.Linear(config.d_model, config.d_model // 4, bias=False),
+                nn.SiLU(),
+                nn.Linear(config.d_model // 4, 1, bias=False),
+            )
+        else:
+            self.coherence_critic = None
 
         self._init_weights()
 
@@ -833,24 +891,40 @@ class DyadicConceptLM(nn.Module):
         cf, _ = self.final_c_gate(df, x)
         return x + (self.l2_scale * self.gamma_cf) * cf
 
+    def score_chunk_coherence(self, h_out: torch.Tensor, K: int) -> torch.Tensor:
+        if self.coherence_critic is None:
+            raise RuntimeError("score_chunk_coherence called when use_contrastive_critic=False")
+        B, T, D = h_out.shape
+        ck = -(-T // K)
+        Tp = K * ck
+        hp = F.pad(h_out, (0, 0, 0, Tp - T)) if Tp != T else h_out
+        h_chunks = hp.view(B, K, ck, D).mean(dim=2)
+        return self.coherence_critic(h_chunks).squeeze(-1)
+
     def window(self, idx: torch.Tensor, lam: float, causal: bool = True,
                mask_emb_flags: Optional[torch.Tensor] = None, prev_l2=None,
                targets: Optional[torch.Tensor] = None):
-        B, T = idx.shape
         x = self.embed(idx, mask_emb_flags)
+        return self.window_from_embeds(x, lam=lam, causal=causal, prev_l2=prev_l2, targets=targets)
+
+    def window_from_embeds(self, x_emb: torch.Tensor, lam: float = 0.0, causal: bool = True,
+                           prev_l2=None, targets: Optional[torch.Tensor] = None):
+        B, T, _ = x_emb.shape
+        x = x_emb
         aux_reg = x.new_zeros(())
         zero = x.new_zeros(())
         stats = {
             "sw1": zero, "z1": zero, "sw2": zero, "z2": zero,
             "p1": None, "aux1_logits": None, "chunk_cw2": None,
             "chunk_clean": None, "next_l2": None, "scene_loss": zero, "mtp_loss": zero,
+            "gauge": None, "h_out": None,
         }
 
         l1_slots, l2_slots = None, None
         do_ckpt = self.config.use_ckpt and self.training and torch.is_grad_enabled()
         for l in range(self.n_passes):
             blk = self.archetypes[0] if self.config.share_backbone else self.archetypes[l]
-            sub = ckpt(blk, x, causal, use_reentrant=False) if do_ckpt else blk(x, causal)
+            sub = ckpt(blk, x, causal, use_reentrant=False) if (do_ckpt and (l % 2 == 0)) else blk(x, causal)
             delta = sub - x
             w, _ = self.pass_gates[l](delta, x)
             x = x + self.gamma[l] * w + self.beta[l]
@@ -858,10 +932,7 @@ class DyadicConceptLM(nn.Module):
                 aux_reg = aux_reg + w.abs().mean()
 
             if self.branch1 is not None and l == self.config.l1_layer:
-                if do_ckpt:
-                    cw1, p1, _, l1_slots, chunk_clean, aux1_logits, sw1, z1 = ckpt(self.branch1, x, causal, use_reentrant=False)
-                else:
-                    cw1, p1, _, l1_slots, chunk_clean, aux1_logits, sw1, z1 = self.branch1(x, causal)
+                cw1, p1, _, l1_slots, chunk_clean, aux1_logits, sw1, z1 = self.branch1(x, causal)
                 stats.update({"sw1": sw1, "z1": z1, "p1": p1, "aux1_logits": aux1_logits, "chunk_clean": chunk_clean})
                 if not self.l1_off:
                     x = x + self.gamma_c1 * cw1
@@ -876,15 +947,10 @@ class DyadicConceptLM(nn.Module):
                     pMg = l1_slots.new_zeros(B, self.n_concepts_l2, 1)
                     pEd = l1_slots.new_zeros(B, self.n_concepts_l2, self.d_model)
                     pMd = l1_slots.new_zeros(B, self.n_concepts_l2, 1)
-                if do_ckpt:
-                    cw2, _, chunk_cw2, sw2, z2, nEg, nMg, nEd, nMd, l2_slots = ckpt(
-                        self.branch2, x, l1_slots, T, causal, pEg, pMg, pEd, pMd, use_reentrant=False
-                    )
-                else:
-                    cw2, _, chunk_cw2, sw2, z2, nEg, nMg, nEd, nMd, l2_slots = self.branch2(
-                        x, l1_slots, T, causal, pEg, pMg, pEd, pMd
-                    )
-                stats.update({"sw2": sw2, "z2": z2, "chunk_cw2": chunk_cw2, "next_l2": (nEg, nMg, nEd, nMd)})
+                cw2, _, chunk_cw2, sw2, z2, nEg, nMg, nEd, nMd, l2_slots, gauge = self.branch2(
+                    x, l1_slots, T, causal, pEg, pMg, pEd, pMd
+                )
+                stats.update({"sw2": sw2, "z2": z2, "chunk_cw2": chunk_cw2, "next_l2": (nEg, nMg, nEd, nMd), "gauge": gauge})
                 if chunk_cw2 is not None and chunk_cw2.size(1) > 1 and B > 1:
                     cn = F.normalize(chunk_cw2.float(), dim=-1)
                     pos_sim = (cn[:, :-1] * cn[:, 1:]).sum(dim=-1)
@@ -902,6 +968,7 @@ class DyadicConceptLM(nn.Module):
             x = self._apply_final_concept_readout(x, l2_slots, T)
 
         h_out = self.ln_f(x)
+        stats["h_out"] = h_out
         if targets is not None:
             if self.mtp_heads is not None and self.training and torch.is_grad_enabled():
                 mtp_l = []
@@ -929,11 +996,12 @@ class DyadicConceptLM(nn.Module):
                 decay.append(p)
             else:
                 nodecay.append(p)
+        use_fused = any(p.is_cuda for p in decay + nodecay + router)
         return torch.optim.AdamW([
             {"params": decay, "weight_decay": weight_decay},
             {"params": nodecay, "weight_decay": 0.0},
             {"params": router, "weight_decay": 0.0, "lr": router_lr},
-        ], lr=learning_rate, betas=betas)
+        ], lr=learning_rate, betas=betas, fused=use_fused)
 
     @torch.no_grad()
     def eval_chain(self, val_t: torch.Tensor, block: int = 1024, bsz: int = 2, chain: int = 4,
@@ -971,9 +1039,103 @@ class DyadicConceptLM(nn.Module):
 
     @torch.no_grad()
     def generate(self, prompt_tokens: torch.Tensor, max_new_tokens: int = 128,
-                 temperature: float = 0.65, top_k: int = 40, repetition_penalty: float = 1.08):
+                 temperature: float = 0.65, top_k: int = 40, repetition_penalty: float = 1.08,
+                 use_immune_refractory: Optional[bool] = None, stride_ratio: float = 0.5,
+                 min_p: float = 0.0, contrastive_alpha: float = 0.0,
+                 contrastive_short_window: int = 32, best_of_n: int = 1,
+                 lookahead_chunk: int = 32):
+        if best_of_n > 1 and prompt_tokens.size(0) == 1:
+            was = self.training
+            self.eval()
+            enabled = self.config.use_immune_refractory if use_immune_refractory is None else use_immune_refractory
+            stride = max(1, int(self.block_size * stride_ratio)) if enabled else self.block_size
+            idx = prompt_tokens.clone()
+            prev_l2 = None
+            if idx.size(1) > self.block_size:
+                n_full = (idx.size(1) - 1) // self.block_size
+                for wi in range(n_full):
+                    _, _, st = self.window(idx[:, wi * self.block_size:(wi + 1) * self.block_size], 0.0, causal=True, prev_l2=prev_l2)
+                    prev_l2 = st["next_l2"]
+                tail_start = n_full * self.block_size
+            else:
+                tail_start = 0
+
+            refrac = torch.zeros(1, self.vocab_size, device=idx.device, dtype=torch.float32) if enabled else None
+            remaining = max_new_tokens
+            while remaining > 0:
+                step_n = min(lookahead_chunk, remaining)
+                c_idx = idx.expand(best_of_n, -1).clone()
+                c_tail = tail_start
+                c_l2 = tuple(t.expand(best_of_n, *t.shape[1:]).clone() for t in prev_l2) if prev_l2 is not None else None
+                c_refrac = refrac.expand(best_of_n, -1).clone() if refrac is not None else None
+                logp_acc = torch.zeros(best_of_n, device=idx.device, dtype=torch.float32)
+
+                for _ in range(step_n):
+                    if c_idx.size(1) - c_tail > self.block_size:
+                        _, _, st = self.window(c_idx[:, c_tail:c_tail + stride], 0.0, causal=True, prev_l2=c_l2)
+                        c_l2 = st["next_l2"]
+                        c_tail += stride
+                    logits, _, st = self.window(c_idx[:, c_tail:], 0.0, causal=True, prev_l2=c_l2)
+                    raw_logp = F.log_softmax(logits[:, -1, :].float(), dim=-1)
+                    next_logits = logits[:, -1, :] / max(temperature, 1e-5)
+                    if repetition_penalty != 1.0:
+                        if enabled and c_refrac is not None:
+                            if st["p1"] is not None and self.branch1 is not None:
+                                c_emb = F.normalize(st["p1"][:, -1, :] @ self.branch1.codebook.weight, dim=-1)
+                                t_emb = F.normalize(self.tok_emb.weight, dim=-1)
+                                tol = torch.sigmoid((c_emb @ t_emb.t() - 0.15) * 8.0)
+                            else:
+                                tol = 0.0
+                            eff_pen = 1.0 + (repetition_penalty - 1.0) * c_refrac * (1.0 - tol)
+                            next_logits = torch.where(next_logits < 0, next_logits * eff_pen, next_logits / eff_pen)
+                        else:
+                            for bi in range(best_of_n):
+                                u = torch.unique(c_idx[bi, c_tail:])
+                                pen = torch.ones_like(next_logits[bi])
+                                pen[u] = repetition_penalty
+                                next_logits[bi] = torch.where(next_logits[bi] < 0, next_logits[bi] * pen, next_logits[bi] / pen)
+                    if min_p > 0.0:
+                        p_tmp = F.softmax(next_logits, dim=-1)
+                        p_thr = min_p * p_tmp.max(dim=-1, keepdim=True).values
+                        next_logits = next_logits.masked_fill(p_tmp < p_thr, -float("inf"))
+                    elif top_k > 0:
+                        v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
+                        next_logits[next_logits < v[:, [-1]]] = -float("inf")
+                    probs = F.softmax(next_logits, dim=-1)
+                    next_tok = torch.multinomial(probs, num_samples=1)
+                    logp_acc += torch.gather(raw_logp, 1, next_tok).squeeze(-1)
+                    if enabled and c_refrac is not None:
+                        c_refrac.mul_(0.985)
+                        c_refrac.scatter_add_(1, next_tok, torch.ones_like(next_tok, dtype=c_refrac.dtype))
+                    c_idx = torch.cat([c_idx, next_tok], dim=1)
+
+                best_bi = 0
+                best_score = -1e9
+                for bi in range(best_of_n):
+                    seq_tail = c_idx[bi, max(0, c_idx.size(1) - 160):].tolist()
+                    trigrams = [tuple(seq_tail[j:j + 3]) for j in range(max(0, len(seq_tail) - 2))]
+                    rep3 = 1.0 - (len(set(trigrams)) / max(1, len(trigrams))) if trigrams else 0.0
+                    sc = (logp_acc[bi].item() / step_n) - 2.0 * rep3
+                    if sc > best_score:
+                        best_score = sc
+                        best_bi = bi
+
+                idx = c_idx[best_bi:best_bi + 1]
+                tail_start = c_tail
+                if c_l2 is not None:
+                    prev_l2 = tuple(t[best_bi:best_bi + 1].clone() for t in c_l2)
+                if c_refrac is not None:
+                    refrac = c_refrac[best_bi:best_bi + 1].clone()
+                remaining -= step_n
+            if was:
+                self.train()
+            return idx
+
         was = self.training
         self.eval()
+        enabled = self.config.use_immune_refractory if use_immune_refractory is None else use_immune_refractory
+        stride = max(1, int(self.block_size * stride_ratio)) if enabled else self.block_size
+
         idx = prompt_tokens.clone()
         prev_l2 = None
         if idx.size(1) > self.block_size:
@@ -985,23 +1147,54 @@ class DyadicConceptLM(nn.Module):
         else:
             tail_start = 0
 
+        refrac = torch.zeros(idx.size(0), self.vocab_size, device=idx.device, dtype=torch.float32) if enabled else None
+
         for _ in range(max_new_tokens):
             if idx.size(1) - tail_start > self.block_size:
-                _, _, st = self.window(idx[:, tail_start:tail_start + self.block_size], 0.0, causal=True, prev_l2=prev_l2)
+                _, _, st = self.window(idx[:, tail_start:tail_start + stride], 0.0, causal=True, prev_l2=prev_l2)
                 prev_l2 = st["next_l2"]
-                tail_start += self.block_size
-            logits, _, _ = self.window(idx[:, tail_start:], 0.0, causal=True, prev_l2=prev_l2)
-            next_logits = logits[:, -1, :] / max(temperature, 1e-5)
+                tail_start += stride
+            logits, _, st = self.window(idx[:, tail_start:], 0.0, causal=True, prev_l2=prev_l2)
+            raw_logits = logits[:, -1, :]
+            if contrastive_alpha > 0.0 and (idx.size(1) - tail_start) > contrastive_short_window:
+                logits_short, _, _ = self.window(idx[:, -contrastive_short_window:], 0.0, causal=True)
+                logp_full = F.log_softmax(raw_logits.float(), dim=-1)
+                logp_short = F.log_softmax(logits_short[:, -1, :].float(), dim=-1)
+                plaus_thr = math.log(max(min_p, 0.01))
+                plaus_mask = logp_full >= (logp_full.max(dim=-1, keepdim=True).values + plaus_thr)
+                cd_logits = (1.0 + contrastive_alpha) * logp_full - contrastive_alpha * logp_short
+                cd_logits = cd_logits.masked_fill(~plaus_mask, -float("inf"))
+                next_logits = cd_logits / max(temperature, 1e-5)
+            else:
+                next_logits = raw_logits / max(temperature, 1e-5)
             if repetition_penalty != 1.0:
-                u = torch.unique(idx[:, tail_start:])
-                pen = torch.ones_like(next_logits)
-                pen[:, u] = repetition_penalty
-                next_logits = torch.where(next_logits < 0, next_logits * pen, next_logits / pen)
-            if top_k > 0:
+                if enabled:
+                    if st["p1"] is not None and self.branch1 is not None:
+                        c_emb = F.normalize(st["p1"][:, -1, :] @ self.branch1.codebook.weight, dim=-1)
+                        t_emb = F.normalize(self.tok_emb.weight, dim=-1)
+                        sim = c_emb @ t_emb.t()
+                        tol = torch.sigmoid((sim - 0.15) * 8.0)
+                    else:
+                        tol = 0.0
+                    eff_pen = 1.0 + (repetition_penalty - 1.0) * refrac * (1.0 - tol)
+                    next_logits = torch.where(next_logits < 0, next_logits * eff_pen, next_logits / eff_pen)
+                else:
+                    u = torch.unique(idx[:, tail_start:])
+                    pen = torch.ones_like(next_logits)
+                    pen[:, u] = repetition_penalty
+                    next_logits = torch.where(next_logits < 0, next_logits * pen, next_logits / pen)
+            if min_p > 0.0:
+                p_tmp = F.softmax(next_logits, dim=-1)
+                p_thr = min_p * p_tmp.max(dim=-1, keepdim=True).values
+                next_logits = next_logits.masked_fill(p_tmp < p_thr, -float("inf"))
+            elif top_k > 0:
                 v, _ = torch.topk(next_logits, min(top_k, next_logits.size(-1)))
                 next_logits[next_logits < v[:, [-1]]] = -float("inf")
             probs = F.softmax(next_logits, dim=-1)
             next_tok = torch.multinomial(probs, num_samples=1)
+            if enabled:
+                refrac.mul_(0.985)
+                refrac.scatter_add_(1, next_tok, torch.ones_like(next_tok, dtype=refrac.dtype))
             idx = torch.cat([idx, next_tok], dim=1)
         if was:
             self.train()
